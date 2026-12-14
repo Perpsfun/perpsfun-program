@@ -1,0 +1,11 @@
+[package]
+name = "sollaunch-math"
+version = "0.1.0"
+edition = "2021"
+description = "Fixed-point math shared by the perp program and the backtest. Every rounding goes against the trader."
+
+[dependencies]
+uint = { version = "0.9.5", default-features = false }
+
+[dev-dependencies]
+proptest = "1.11"

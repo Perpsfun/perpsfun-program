@@ -1,0 +1,33 @@
+[package]
+name = "shong_pump"
+version = "0.1.0"
+edition = "2021"
+description = "ShongFun on pump.fun: launches coins on pump with the launchpad as creator, and runs vault perps on graduated coins."
+
+[lib]
+crate-type = ["cdylib", "lib"]
+name = "shong_pump"
+
+[features]
+default = []
+cpi = ["no-entrypoint"]
+no-entrypoint = []
+no-idl = []
+no-log-ix-name = []
+idl-build = ["anchor-lang/idl-build"]
+anchor-debug = []
+custom-heap = []
+custom-panic = []
+# local demo chain only: minute-scale time floors (never in a release build)
+localnet = []
+
+[dependencies]
+anchor-lang = { version = "0.32.1", features = ["init-if-needed"] }
+bytemuck = { version = "1.20", features = ["derive", "min_const_generics"] }
+sollaunch-math = { path = "../../../crates/math" }
+
+[dev-dependencies]
+proptest = "1.11"
+
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(target_os, values("solana"))'] }
