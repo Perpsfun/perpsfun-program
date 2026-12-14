@@ -20,6 +20,25 @@ pub mod engine;
 pub mod oracle;
 #[cfg(test)]
 mod engine_tests;
+#[cfg(test)]
+mod split_tests {
+    use super::Split;
+    const fn s(dev_bps: u16, fund_bps: u16, treasury_bps: u16) -> Split {
+        Split { dev_bps, fund_bps, treasury_bps }
+    }
+    #[test]
+    fn any_split_of_10000_is_accepted_including_no_creator_share() {
+        for ok in [s(0, 7000, 3000), s(6000, 2000, 2000), s(0, 10_000, 0), s(10_000, 0, 0)] {
+            assert!(ok.check().is_ok(), "{ok:?}");
+        }
+    }
+    #[test]
+    fn splits_that_do_not_add_up_are_refused() {
+        for bad in [s(0, 7000, 2999), s(0, 7000, 3001), s(0, 0, 0), s(u16::MAX, u16::MAX, 2)] {
+            assert!(bad.check().is_err(), "{bad:?}");
+        }
+    }
+}
 
 use engine::{Acct as EAcct, Bal, Bank, Cfg, Closed, EErr, Mkt};
 use oracle::{spot_from_reserves, Oracle, View};
@@ -39,8 +58,8 @@ const UPDATE_FEE_SHARES: [u8; 8] = [189, 13, 136, 99, 187, 164, 237, 35];
 const POOL_DISC: [u8; 8] = [241, 154, 109, 4, 17, 177, 109, 188];
 
 pub const CREATOR_SEED: &[u8] = b"creator";
-/// Creator-fee split bounds: the launching dev always keeps at least half.
-pub const MIN_DEV_BPS: u16 = 5000;
+/// Creator-fee split: any split of 10,000 bps is allowed, including 0 for the launching dev (Dec 14 2026: new coins
+/// send their creator fee to the vault and the treasury; a 0 share is left out of pump's shareholder list at launch).
 /// so the creator PDA can pay rent for pump's sharing config
 const CREATOR_TOPUP: u64 = 10_000_000;
 /// the first coin's own minimum age may not go below this
@@ -734,7 +753,7 @@ pub struct Split {
 impl Split {
     pub fn check(&self) -> Result<()> {
         require!(
-            self.dev_bps as u32 + self.fund_bps as u32 + self.treasury_bps as u32 == 10_000 && self.dev_bps >= MIN_DEV_BPS,
+            self.dev_bps as u32 + self.fund_bps as u32 + self.treasury_bps as u32 == 10_000,
             ShongError::BadParams
         );
         Ok(())
