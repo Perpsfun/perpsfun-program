@@ -289,6 +289,27 @@ pub mod shong_pump {
         Ok(())
     }
 
+    /// Anyone (keepers): the same sweep for a coin that has no market (it has not graduated, or never will). Its fund
+    /// account could otherwise only be emptied by `sweep_fund`, which needs a market, so a coin that never graduates
+    /// kept its vault share there for good (review Dec 14 2026, HIGH-2). The money goes to the shared vault only: it is
+    /// not counted toward any one coin's draw, so paying SOL into a coin's fund never raises what that coin's winners can
+    /// take. Once the coin has a market, `sweep_fund` is the one to use (this refuses).
+    pub fn sweep_fund_unlisted(ctx: Context<SweepFundUnlisted>) -> Result<()> {
+        let a = &mut *ctx.accounts;
+        require!(a.market.data_is_empty(), ShongError::BadState);
+        let f = a.fund.to_account_info();
+        let keep = Rent::get()?.minimum_balance(f.data_len());
+        let amt = f.lamports().saturating_sub(keep);
+        if amt == 0 {
+            return Ok(());
+        }
+        **f.try_borrow_mut_lamports()? -= amt;
+        **a.bank.to_account_info().try_borrow_mut_lamports()? += amt;
+        engine::fund_vault(&mut a.config.bank, amt as u128).map_err(err)?;
+        emit!(Swept { mint: a.launch.mint, amount: amt });
+        Ok(())
+    }
+
     // ------------------------------------------------------------------ markets
 
     /// Anyone, once the coin has graduated: opens the market record and starts its oracle.
@@ -918,6 +939,22 @@ pub struct SweepFund<'info> {
     #[account(mut, seeds = [b"market", market.mint.as_ref()], bump)]
     pub market: Account<'info, Market>,
     #[account(mut, seeds = [b"fund", market.mint.as_ref()], bump)]
+    pub fund: Account<'info, MarketFund>,
+}
+
+#[derive(Accounts)]
+pub struct SweepFundUnlisted<'info> {
+    #[account(mut, seeds = [b"config"], bump)]
+    pub config: Account<'info, Config>,
+    #[account(mut, seeds = [b"bank"], bump = config.bank_bump)]
+    pub bank: Account<'info, BankVault>,
+    /// the coin was launched through us (its record names the mint)
+    #[account(seeds = [b"launch", launch.mint.as_ref()], bump)]
+    pub launch: Account<'info, LaunchRecord>,
+    /// CHECK: the coin's market address; must be empty (no market yet), checked in the instruction
+    #[account(seeds = [b"market", launch.mint.as_ref()], bump)]
+    pub market: UncheckedAccount<'info>,
+    #[account(mut, seeds = [b"fund", launch.mint.as_ref()], bump)]
     pub fund: Account<'info, MarketFund>,
 }
 
