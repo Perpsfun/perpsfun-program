@@ -22,7 +22,7 @@ pub mod oracle;
 mod engine_tests;
 #[cfg(test)]
 mod split_tests {
-    use super::Split;
+    use super::{pot_split, stage2_of, Split};
     const fn s(dev_bps: u16, fund_bps: u16, treasury_bps: u16) -> Split {
         Split { dev_bps, fund_bps, treasury_bps }
     }
@@ -31,6 +31,49 @@ mod split_tests {
         for ok in [s(0, 7000, 3000), s(6000, 2000, 2000), s(0, 10_000, 0), s(10_000, 0, 0)] {
             assert!(ok.check().is_ok(), "{ok:?}");
         }
+    }
+    #[test]
+    fn stage_two_moves_the_reward_from_the_vault_share_to_the_creator() {
+        assert_eq!(stage2_of(s(0, 7000, 3000), 1000), s(1000, 6000, 3000));
+        assert_eq!(stage2_of(s(0, 500, 9500), 1000), s(500, 0, 9500));
+        assert!(stage2_of(s(0, 7000, 3000), 1000).check().is_ok());
+    }
+    const SOL: u64 = 1_000_000_000;
+    fn run(to_vault: u64, amt: u64) -> (u64, u64, u64) {
+        pot_split(s(0, 7000, 3000), s(1000, 6000, 3000), 20 * SOL, to_vault, amt)
+    }
+    #[test]
+    fn before_the_threshold_it_pays_70_30() {
+        assert_eq!(run(0, 10 * SOL), (0, 7 * SOL, 3 * SOL));
+    }
+    #[test]
+    fn after_the_threshold_it_pays_10_60_30() {
+        assert_eq!(run(20 * SOL, 10 * SOL), (SOL, 6 * SOL, 3 * SOL));
+        assert_eq!(run(25 * SOL, 10 * SOL), (SOL, 6 * SOL, 3 * SOL));
+    }
+    #[test]
+    fn a_payment_that_crosses_the_threshold_is_split_at_it() {
+        // 19 SOL in: 1 more SOL for the vault takes 1/0.7 = 1.428571429 SOL at 70/30, the rest pays 10/60/30
+        let (d, v, t) = run(19 * SOL, 10 * SOL);
+        assert_eq!(d + v + t, 10 * SOL);
+        let a1 = 1_428_571_429u64; // ceil(1 SOL * 10000 / 7000)
+        let rest = 10 * SOL - a1;
+        assert_eq!(d, rest / 10);
+        assert_eq!(t, a1 * 3 / 10 + rest * 3 / 10);
+        // the vault reached the threshold with the stage-1 part
+        assert!(a1 - a1 * 3 / 10 >= SOL);
+    }
+    #[test]
+    fn every_lamport_is_paid_out_and_none_invented() {
+        for (tv, amt) in [(0, 1), (0, 3), (19 * SOL + 999, 7), (0, u64::MAX / 2), (20 * SOL - 1, 2 * SOL), (u64::MAX - 5, 10)] {
+            let (d, v, t) = run(tv, amt);
+            assert_eq!(d as u128 + v as u128 + t as u128, amt as u128, "{tv} {amt}");
+        }
+    }
+    #[test]
+    fn no_vault_share_means_it_never_reaches_stage_two() {
+        let (d, v, t) = pot_split(s(0, 0, 10_000), s(0, 0, 10_000), 20 * SOL, 0, 5 * SOL);
+        assert_eq!((d, v, t), (0, 0, 5 * SOL));
     }
     #[test]
     fn splits_that_do_not_add_up_are_refused() {
@@ -62,6 +105,12 @@ pub const CREATOR_SEED: &[u8] = b"creator";
 /// send their creator fee to the vault and the treasury; a 0 share is left out of pump's shareholder list at launch).
 /// so the creator PDA can pay rent for pump's sharing config
 const CREATOR_TOPUP: u64 = 10_000_000;
+/// Progressive split (Dec 2026, coins launched from this version on): pump pays a coin's whole creator fee to its pot;
+/// the pot pays out at the launch split (config.split) until the coin's own fees have put POT_THRESHOLD into the vault,
+/// then POT_REWARD_BPS more to the creator, taken from the vault share. Both are copied into the pot at launch, so a
+/// later upgrade can't move a live coin's goalposts.
+pub const POT_THRESHOLD: u64 = 20_000_000_000;
+pub const POT_REWARD_BPS: u16 = 1000;
 /// the first coin's own minimum age may not go below this
 #[cfg(not(feature = "localnet"))]
 pub const FIRST_MIN_AGE_FLOOR: u32 = 600;
@@ -121,7 +170,8 @@ pub mod shong_pump {
         Ok(())
     }
 
-    /// Admin: the creator-fee split for coins launched from now on (pump locks each coin's split at launch).
+    /// Admin: the creator-fee split for coins launched from now on: stage 1 of their pot (stage 2 moves POT_REWARD_BPS from
+    /// the vault share to the creator once the coin's fees have put POT_THRESHOLD into the vault). Fixed per coin at launch.
     pub fn set_split(ctx: Context<Admin>, split: Split) -> Result<()> {
         split.check()?;
         ctx.accounts.config.split = split;
@@ -218,14 +268,9 @@ pub mod shong_pump {
         invoke_signed(&cpi_ix(PUMP_FEES, share_accs, Some(2), CREATE_FEE_SHARING_CONFIG.to_vec()), share_accs, &[seeds])?;
         let mut data = UPDATE_FEE_SHARES.to_vec();
         let sp = c.split;
-        let shares: Vec<(Pubkey, u16)> = [
-            (ctx.accounts.dev_payout.key(), sp.dev_bps),
-            (ctx.accounts.fund.key(), sp.fund_bps),
-            (ctx.accounts.treasury.key(), sp.treasury_bps),
-        ]
-        .into_iter()
-        .filter(|x| x.1 > 0)
-        .collect();
+        // pump pays the whole creator fee to the coin's pot; sweep_pot splits it by stage (pump allows one update only,
+        // so a split that changes over time has to be ours)
+        let shares: Vec<(Pubkey, u16)> = vec![(ctx.accounts.pot.key(), 10_000)];
         shares.serialize(&mut data)?;
         invoke_signed(&cpi_ix(PUMP_FEES, update_accs, Some(2), data), update_accs, &[seeds])?;
         // the result, not just the inputs: this coin's curve is pump's, not in mayhem mode, and its creator is now its
@@ -251,7 +296,11 @@ pub mod shong_pump {
         dp.mint = mint;
         dp.dev = dev;
         dp.bump = ctx.bumps.dev_payout;
-        ctx.accounts.fund.mint = mint;
+        let pot = &mut ctx.accounts.pot;
+        pot.mint = mint;
+        pot.stage1 = sp;
+        pot.stage2 = stage2_of(sp, POT_REWARD_BPS);
+        pot.threshold = POT_THRESHOLD;
         emit!(Launched { mint, launcher: l.launcher, dev, first });
         Ok(())
     }
@@ -269,6 +318,33 @@ pub mod shong_pump {
     /// The dev moves their payout to a new wallet (signed by the current one; no admin recovery by design).
     pub fn rotate_dev(ctx: Context<DevOnly>, new_dev: Pubkey) -> Result<()> {
         ctx.accounts.dev_payout.dev = new_dev;
+        Ok(())
+    }
+
+    /// Anyone (keepers): pay out a coin's pot (its whole creator fee, paid in by pump) by stage: the creator's share to
+    /// its dev payout account, the treasury's to the treasury, the vault's into the shared vault (never counted toward
+    /// that coin's own draw). Run after pump's distribution. SOL paid straight into a pot is paid out the same way.
+    pub fn sweep_pot(ctx: Context<SweepPot>) -> Result<()> {
+        let a = &mut *ctx.accounts;
+        let p = a.pot.to_account_info();
+        let keep = Rent::get()?.minimum_balance(p.data_len());
+        let amt = p.lamports().saturating_sub(keep);
+        if amt == 0 {
+            return Ok(());
+        }
+        let pot = &mut a.pot;
+        let (d, v, t) = pot_split(pot.stage1, pot.stage2, pot.threshold, pot.to_vault, amt);
+        pot.to_vault = pot.to_vault.saturating_add(v);
+        pot.to_dev = pot.to_dev.saturating_add(d);
+        pot.to_treasury = pot.to_treasury.saturating_add(t);
+        **p.try_borrow_mut_lamports()? -= amt;
+        **a.dev_payout.to_account_info().try_borrow_mut_lamports()? += d;
+        **a.treasury.to_account_info().try_borrow_mut_lamports()? += t;
+        **a.bank.to_account_info().try_borrow_mut_lamports()? += v;
+        // the shared vault only, never the coin's own draw (m.bud): otherwise a creator could pay SOL into their own
+        // pot to reach the threshold and win it back through perps on a coin they control (review Dec 14 2026, HIGH-1)
+        engine::fund_vault(&mut a.config.bank, v as u128).map_err(err)?;
+        emit!(PotSwept { mint: a.pot.mint, to_dev: d, to_vault: v, to_treasury: t, vault_total: a.pot.to_vault });
         Ok(())
     }
 
@@ -781,11 +857,57 @@ impl Split {
     }
 }
 
+/// Stage 2 of the progressive split: `reward` bps more for the creator, taken from the vault share (at most all of it).
+pub fn stage2_of(s1: Split, reward: u16) -> Split {
+    let r = reward.min(s1.fund_bps);
+    Split { dev_bps: s1.dev_bps + r, fund_bps: s1.fund_bps - r, treasury_bps: s1.treasury_bps }
+}
+
+fn apply(s: Split, x: u64) -> (u64, u64, u64) {
+    let d = (x as u128 * s.dev_bps as u128 / 10_000) as u64;
+    let t = (x as u128 * s.treasury_bps as u128 / 10_000) as u64;
+    (d, x - d - t, t) // rounding goes to the vault
+}
+
+/// How `amt` lamports in a coin's pot are paid out: (creator, vault, treasury). Stage 1 until the coin's vault total
+/// `to_vault` reaches `threshold`, stage 2 after; a payment that crosses it is split at the point where it does.
+pub fn pot_split(s1: Split, s2: Split, threshold: u64, to_vault: u64, amt: u64) -> (u64, u64, u64) {
+    let mut a1 = 0u64;
+    if to_vault < threshold {
+        a1 = if s1.fund_bps == 0 {
+            amt
+        } else {
+            let need = (threshold - to_vault) as u128;
+            let fb = s1.fund_bps as u128;
+            ((need * 10_000 + fb - 1) / fb).min(amt as u128) as u64
+        };
+    }
+    let (d1, v1, t1) = apply(s1, a1);
+    let (d2, v2, t2) = apply(s2, amt - a1);
+    (d1 + d2, v1 + v2, t1 + t2)
+}
+
 /// A coin's creator-fee vault share lands here (pump pays it), until swept into the vault.
 #[account]
 #[derive(InitSpace)]
 pub struct MarketFund {
     pub mint: Pubkey,
+}
+
+/// Coins launched from the progressive-split version on: pump pays the coin's whole creator fee here, and `sweep_pot`
+/// pays it out (creator / vault / treasury) by stage. The terms are fixed at launch.
+#[account]
+#[derive(InitSpace)]
+pub struct CoinPot {
+    pub mint: Pubkey,
+    pub stage1: Split,
+    pub stage2: Split,
+    /// lamports this coin's fees must put into the vault before stage 2
+    pub threshold: u64,
+    /// running totals paid out of this pot
+    pub to_vault: u64,
+    pub to_dev: u64,
+    pub to_treasury: u64,
 }
 
 /// Holds every lamport the books count.
@@ -925,8 +1047,8 @@ pub struct Launch<'info> {
     pub launch: Account<'info, LaunchRecord>,
     #[account(init, payer = payer, space = 8 + DevPayout::INIT_SPACE, seeds = [b"dev_payout", mint.key().as_ref()], bump)]
     pub dev_payout: Account<'info, DevPayout>,
-    #[account(init, payer = payer, space = 8 + MarketFund::INIT_SPACE, seeds = [b"fund", mint.key().as_ref()], bump)]
-    pub fund: Account<'info, MarketFund>,
+    #[account(init, payer = payer, space = 8 + CoinPot::INIT_SPACE, seeds = [b"pot", mint.key().as_ref()], bump)]
+    pub pot: Account<'info, CoinPot>,
     pub system_program: Program<'info, System>,
 }
 
@@ -956,6 +1078,20 @@ pub struct SweepFundUnlisted<'info> {
     pub market: UncheckedAccount<'info>,
     #[account(mut, seeds = [b"fund", launch.mint.as_ref()], bump)]
     pub fund: Account<'info, MarketFund>,
+}
+
+#[derive(Accounts)]
+pub struct SweepPot<'info> {
+    #[account(mut, seeds = [b"config"], bump)]
+    pub config: Account<'info, Config>,
+    #[account(mut, seeds = [b"bank"], bump = config.bank_bump)]
+    pub bank: Account<'info, BankVault>,
+    #[account(mut, seeds = [b"pot", pot.mint.as_ref()], bump)]
+    pub pot: Account<'info, CoinPot>,
+    #[account(mut, seeds = [b"dev_payout", pot.mint.as_ref()], bump = dev_payout.bump)]
+    pub dev_payout: Account<'info, DevPayout>,
+    #[account(mut, seeds = [b"treasury"], bump = treasury.bump)]
+    pub treasury: Account<'info, Treasury>,
 }
 
 #[derive(Accounts)]
@@ -1166,6 +1302,16 @@ pub struct Launched {
     pub launcher: Pubkey,
     pub dev: Pubkey,
     pub first: bool,
+}
+
+#[event]
+pub struct PotSwept {
+    pub mint: Pubkey,
+    pub to_dev: u64,
+    pub to_vault: u64,
+    pub to_treasury: u64,
+    /// this coin's vault total after the sweep (stage 2 from POT_THRESHOLD)
+    pub vault_total: u64,
 }
 
 #[event]
